@@ -1,0 +1,4 @@
+fusepy
+boto3
+matplotlib
+numpy

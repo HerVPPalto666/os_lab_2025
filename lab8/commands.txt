@@ -1,0 +1,79 @@
+# Lab8 commands (FUSE / MinIO / hybrid storage)
+
+# --- Arch ---
+sudo pacman -Syu
+sudo pacman -S --noconfirm fuse2 fuse3 python python-pip python-virtualenv docker docker-compose
+# optional FUSE S3 clients:
+# sudo pacman -S --noconfirm s3fs-fuse
+# goofys: download binary from GitHub releases
+
+cd lab8
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+
+# Task 1
+cd task1
+../.venv/bin/python test_sqlitefs.py
+mkdir -p /tmp/sqlitefs_mnt
+../.venv/bin/python sqlitefs.py /tmp/sqlitefs_mnt --database test.db --foreground &
+sleep 1
+echo 'Hello, FUSE!' > /tmp/sqlitefs_mnt/test.txt
+cat /tmp/sqlitefs_mnt/test.txt
+mkdir /tmp/sqlitefs_mnt/mydir
+ls -la /tmp/sqlitefs_mnt/
+fusermount -u /tmp/sqlitefs_mnt
+cd ..
+
+# Task 2
+cd task2
+docker compose up -d
+sleep 5
+../.venv/bin/python -m benchmark.main --output results
+# optional mounts:
+# echo 'minioadmin:minioadmin123' > ~/.passwd-s3fs && chmod 600 ~/.passwd-s3fs
+# s3fs benchmark /mnt/s3fs -o passwd_file=$HOME/.passwd-s3fs -o url=http://127.0.0.1:9000 -o use_path_request_style
+# ../.venv/bin/python -m benchmark.main --output results --s3fs-mount /mnt/s3fs
+docker compose down -v
+cd ..
+
+# Task 3
+cd task3
+docker compose up -d --build
+docker compose run --rm app
+# put demo.txt hello
+# get demo.txt
+# status
+# migrate
+# quit
+docker compose down -v
+cd ..
+
+# --- Ubuntu ---
+sudo apt -y update
+sudo apt -y install fuse libfuse-dev python3 python3-pip python3-venv docker.io docker-compose-v2 s3fs
+
+cd lab8
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+
+cd task1
+../.venv/bin/python test_sqlitefs.py
+mkdir -p /tmp/sqlitefs_mnt
+../.venv/bin/python sqlitefs.py /tmp/sqlitefs_mnt --database test.db --foreground &
+sleep 1
+echo 'Hello, FUSE!' > /tmp/sqlitefs_mnt/test.txt
+cat /tmp/sqlitefs_mnt/test.txt
+fusermount -u /tmp/sqlitefs_mnt
+cd ..
+
+cd task2
+docker compose up -d
+sleep 5
+../.venv/bin/python -m benchmark.main --output results
+docker compose down -v
+cd ..
+
+cd task3
+docker compose up -d --build
+docker compose run --rm app
+docker compose down -v

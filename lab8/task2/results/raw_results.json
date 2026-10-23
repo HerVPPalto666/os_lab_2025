@@ -1,0 +1,38 @@
+{
+  "local-fs:fs-seq-write": {
+    "name": "fs-seq-write:seqw",
+    "throughput_mbps": 2690.165078816396,
+    "iops": 5380.330157632792,
+    "latency_avg_ms": 0.18586220003271592,
+    "latency_p95_ms": 0.2761376000535164,
+    "latency_p99_ms": 0.3262251199203092,
+    "errors": 0
+  },
+  "local-fs:fs-seq-read": {
+    "name": "fs-seq-read:seqr",
+    "throughput_mbps": 5789.109682066504,
+    "iops": 11578.219364133009,
+    "latency_avg_ms": 0.08636906665439407,
+    "latency_p95_ms": 0.14987999991262746,
+    "latency_p99_ms": 0.2557031998867386,
+    "errors": 0
+  },
+  "local-fs:fs-random-io": {
+    "name": "fs-random-io:rand",
+    "throughput_mbps": 275.19500547466185,
+    "iops": 35224.96070075672,
+    "latency_avg_ms": 0.028388959990479634,
+    "latency_p95_ms": 0.03540979996614624,
+    "latency_p99_ms": 0.05150576002051817,
+    "errors": 0
+  },
+  "local-fs:fs-small-files": {
+    "name": "fs-small-files:small",
+    "throughput_mbps": 83.3292090428549,
+    "iops": 21332.277514970854,
+    "latency_avg_ms": 0.04687732002821576,
+    "latency_p95_ms": 0.05986960004520367,
+    "latency_p99_ms": 0.07286183992619041,
+    "errors": 0
+  }
+}

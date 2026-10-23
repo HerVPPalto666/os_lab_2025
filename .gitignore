@@ -1,0 +1,5 @@
+lab8/**/*.pyc
+lab8/**/__pycache__/
+lab8/task1/*.db
+lab8/task1/test.db
+lab8/.venv/
