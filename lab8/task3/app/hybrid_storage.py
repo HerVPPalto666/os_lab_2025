@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Демонстрационное хранилище с одним процессом-владельцем метаданных."""
 import hashlib
 import json
 import os
@@ -55,7 +54,6 @@ class HybridStorageManager:
 
     def _read(self, meta):
         data = (self.paths[meta.tier] / meta.filename).read_bytes()
-        # Старые записи менеджера содержат MD5.
         digest = hashlib.md5 if len(meta.checksum) == 32 else hashlib.sha256
         if digest(data).hexdigest() != meta.checksum:
             raise IOError(f"Контрольная сумма {meta.filename} отличается")

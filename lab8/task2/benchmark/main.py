@@ -56,7 +56,6 @@ def main():
         try:
             results["native-s3"] = run_suite(NativeS3(client, args.bucket, prefix))
         finally:
-            # При прерывании очищаем только уникальный префикс своего запуска.
             pages = client.get_paginator("list_objects_v2").paginate(Bucket=args.bucket, Prefix=prefix)
             for page in pages:
                 for obj in page.get("Contents", []):

@@ -1,4 +1,3 @@
-"""Демонстрация через stdin CLI и независимую проверку объекта через S3 API."""
 import os
 import subprocess
 import sys
