@@ -21,10 +21,22 @@ class SQLiteFS(Operations):
             mode = stat.S_IFDIR | 0o755
             self.db.create_file("/", mode, os.getuid(), os.getgid(), is_dir=True)
 
-    def getattr(self, path, fh=None):
+    def _entry(self, path):
         row = self.db.get_file(path)
         if row is None:
             raise FuseOSError(errno.ENOENT)
+        return row
+
+    def _directory(self, path):
+        if not stat.S_ISDIR(self._entry(path)["mode"]):
+            raise FuseOSError(errno.ENOTDIR)
+
+    def _regular(self, path):
+        if stat.S_ISDIR(self._entry(path)["mode"]):
+            raise FuseOSError(errno.EISDIR)
+
+    def getattr(self, path, fh=None):
+        row = self._entry(path)
         return {
             "st_mode": row["mode"],
             "st_nlink": row["nlink"],
@@ -37,16 +49,14 @@ class SQLiteFS(Operations):
         }
 
     def readdir(self, path, fh):
-        if self.db.get_file(path) is None:
-            raise FuseOSError(errno.ENOENT)
+        self._directory(path)
         return [".", ".."] + self.db.list_children(path)
 
     def create(self, path, mode, fi=None):
         if self.db.get_file(path) is not None:
             raise FuseOSError(errno.EEXIST)
         parent = os.path.dirname(path) or "/"
-        if parent != "/" and self.db.get_file(parent) is None:
-            raise FuseOSError(errno.ENOENT)
+        self._directory(parent)
         self.db.create_file(
             path, stat.S_IFREG | (mode & 0o777), os.getuid(), os.getgid(), is_dir=False
         )
@@ -54,37 +64,27 @@ class SQLiteFS(Operations):
         return self.fd
 
     def open(self, path, flags):
-        if self.db.get_file(path) is None:
-            raise FuseOSError(errno.ENOENT)
+        self._regular(path)
         self.fd += 1
         return self.fd
 
     def read(self, path, size, offset, fh):
-        data = self.db.read_data(path)
+        self._regular(path)
+        data = self.db.read_data(path, size, offset)
         self.db.update_attrs(path, atime=time.time())
-        return data[offset : offset + size]
+        return data
 
     def write(self, path, data, offset, fh):
-        current = bytearray(self.db.read_data(path))
-        end = offset + len(data)
-        if len(current) < end:
-            current.extend(b"\x00" * (end - len(current)))
-        current[offset:end] = data
-        self.db.write_data(path, bytes(current))
+        self._regular(path)
+        self.db.write_data(path, data, offset)
         return len(data)
 
     def truncate(self, path, length, fh=None):
-        current = self.db.read_data(path)
-        if length < len(current):
-            new_data = current[:length]
-        else:
-            new_data = current + b"\x00" * (length - len(current))
-        self.db.write_data(path, new_data)
+        self._regular(path)
+        self.db.truncate(path, length)
 
     def unlink(self, path):
-        row = self.db.get_file(path)
-        if row is None:
-            raise FuseOSError(errno.ENOENT)
+        row = self._entry(path)
         if stat.S_ISDIR(row["mode"]):
             raise FuseOSError(errno.EISDIR)
         self.db.delete_file(path)
@@ -93,16 +93,13 @@ class SQLiteFS(Operations):
         if self.db.get_file(path) is not None:
             raise FuseOSError(errno.EEXIST)
         parent = os.path.dirname(path) or "/"
-        if parent != "/" and self.db.get_file(parent) is None:
-            raise FuseOSError(errno.ENOENT)
+        self._directory(parent)
         self.db.create_file(
             path, stat.S_IFDIR | (mode & 0o777), os.getuid(), os.getgid(), is_dir=True
         )
 
     def rmdir(self, path):
-        row = self.db.get_file(path)
-        if row is None:
-            raise FuseOSError(errno.ENOENT)
+        row = self._entry(path)
         if not stat.S_ISDIR(row["mode"]):
             raise FuseOSError(errno.ENOTDIR)
         if path == "/":
@@ -112,16 +109,12 @@ class SQLiteFS(Operations):
         self.db.delete_file(path)
 
     def chmod(self, path, mode):
-        row = self.db.get_file(path)
-        if row is None:
-            raise FuseOSError(errno.ENOENT)
+        row = self._entry(path)
         new_mode = (row["mode"] & ~0o777) | (mode & 0o777)
         self.db.update_attrs(path, mode=new_mode, ctime=time.time())
 
     def chown(self, path, uid, gid):
-        row = self.db.get_file(path)
-        if row is None:
-            raise FuseOSError(errno.ENOENT)
+        row = self._entry(path)
         updates = {"ctime": time.time()}
         if uid != -1:
             updates["uid"] = uid
@@ -130,16 +123,26 @@ class SQLiteFS(Operations):
         self.db.update_attrs(path, **updates)
 
     def rename(self, old, new):
-        if self.db.get_file(old) is None:
-            raise FuseOSError(errno.ENOENT)
-        if self.db.get_file(new) is not None:
-            raise FuseOSError(errno.EEXIST)
+        source = self._entry(old)
+        if old == new:
+            return
+        if "/" in (old, new):
+            raise FuseOSError(errno.EBUSY)
+        self._directory(os.path.dirname(new) or "/")
+        if new.startswith(old + "/"):
+            raise FuseOSError(errno.EINVAL)
+        target = self.db.get_file(new)
+        if target:
+            if stat.S_ISDIR(source["mode"]):
+                self._directory(new)
+                if self.db.count_children(new):
+                    raise FuseOSError(errno.ENOTEMPTY)
+            else:
+                self._regular(new)
         self.db.rename(old, new)
 
     def utimens(self, path, times=None):
-        row = self.db.get_file(path)
-        if row is None:
-            raise FuseOSError(errno.ENOENT)
+        row = self._entry(path)
         now = time.time()
         if times is None:
             atime, mtime = now, now
@@ -158,7 +161,7 @@ def main():
     os.makedirs(args.mountpoint, exist_ok=True)
     db = Database(args.database)
     fs = SQLiteFS(db)
-    FUSE(fs, args.mountpoint, foreground=args.foreground, allow_other=False)
+    FUSE(fs, args.mountpoint, foreground=args.foreground, nothreads=True, default_permissions=True)
 
 
 if __name__ == "__main__":

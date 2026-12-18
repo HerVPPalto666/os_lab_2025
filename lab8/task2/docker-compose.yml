@@ -1,21 +1,36 @@
+name: oslab8-bench
 services:
   minio:
-    image: minio/minio:latest
-    container_name: lab8-minio
-    ports:
-      - "9000:9000"
-      - "9001:9001"
+    build:
+      context: ../docker
+      dockerfile: Dockerfile.minio
+    image: oslab8-minio
     environment:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin123
-    command: server /data --console-address ":9001"
+    ports:
+      - "127.0.0.1:${LAB8_CONSOLE_PORT:-9001}:9001"
     volumes:
       - minio_data:/data
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
+  lab:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.lab
+    image: oslab8-lab
+    devices:
+      - /dev/fuse
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
+    environment:
+      S3_ENDPOINT: http://minio:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin123
+    volumes:
+      - ./results:/results
+    depends_on:
+      - minio
+    command: benchmark-demo.sh
 volumes:
   minio_data:

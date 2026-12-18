@@ -1,0 +1,12 @@
+{
+  "name": "ОС — ЛР8 (Docker и FUSE)",
+  "image": "mcr.microsoft.com/devcontainers/base:bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  "runArgs": ["--device=/dev/fuse"],
+  "forwardPorts": [9001],
+  "portsAttributes": {
+    "9001": {"label": "Консоль учебного MinIO", "onAutoForward": "silent"}
+  }
+}

@@ -2,7 +2,7 @@ import sqlite3
 import threading
 import time
 import os
-import stat
+CHUNK = 4096
 
 
 class Database:
@@ -37,15 +37,29 @@ class Database:
                 )
                 """
             )
+            cursor.execute("BEGIN")
+            columns = {row["name"] for row in cursor.execute("PRAGMA table_info(file_data)")}
+            legacy = bool(columns) and "chunk_index" not in columns
+            if legacy:
+                cursor.execute("ALTER TABLE file_data RENAME TO old_data")
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS file_data (
-                    file_id INTEGER PRIMARY KEY,
+                    file_id INTEGER NOT NULL,
+                    chunk_index INTEGER NOT NULL,
                     data BLOB NOT NULL,
+                    PRIMARY KEY (file_id, chunk_index),
                     FOREIGN KEY(file_id) REFERENCES files(id) ON DELETE CASCADE
                 )
                 """
             )
+            if legacy:
+                for file_id, data in conn.execute("SELECT file_id, data FROM old_data"):
+                    conn.executemany("INSERT INTO file_data VALUES (?,?,?)", (
+                        (file_id, offset // CHUNK, data[offset:offset + CHUNK])
+                        for offset in range(0, len(data), CHUNK)
+                    ))
+                cursor.execute("DROP TABLE old_data")
             conn.commit()
             conn.close()
 
@@ -61,16 +75,12 @@ class Database:
     def list_children(self, path):
         with self.lock:
             conn = self._connect()
-            if path == "/":
-                rows = conn.execute(
-                    "SELECT path FROM files WHERE path GLOB '/*' AND path NOT GLOB '/*/*' AND path != '/'"
-                ).fetchall()
-            else:
-                base = path.rstrip("/")
-                rows = conn.execute(
-                    "SELECT path FROM files WHERE path GLOB ? AND path NOT GLOB ?",
-                    (base + "/*", base + "/*/*"),
-                ).fetchall()
+            prefix = path.rstrip("/") + "/"
+            rows = conn.execute(
+                "SELECT path FROM files WHERE substr(path,1,length(?))=? "
+                "AND length(path)>length(?) AND instr(substr(path,length(?)+1),'/')=0",
+                (prefix, prefix, prefix, prefix),
+            ).fetchall()
             conn.close()
             names = []
             for row in rows:
@@ -91,14 +101,6 @@ class Database:
                 """,
                 (path, mode, uid, gid, now, now, now, nlink),
             )
-            if not is_dir:
-                file_id = conn.execute(
-                    "SELECT id FROM files WHERE path = ?", (path,)
-                ).fetchone()["id"]
-                conn.execute(
-                    "INSERT INTO file_data (file_id, data) VALUES (?, ?)",
-                    (file_id, b""),
-                )
             conn.commit()
             conn.close()
 
@@ -126,59 +128,76 @@ class Database:
             conn.commit()
             conn.close()
 
-    def read_data(self, path):
+    def read_data(self, path, size, offset):
         with self.lock:
             conn = self._connect()
-            row = conn.execute(
-                """
-                SELECT file_data.data FROM file_data
-                JOIN files ON files.id = file_data.file_id
-                WHERE files.path = ?
-                """,
-                (path,),
-            ).fetchone()
-            conn.close()
-            return bytes(row["data"]) if row else b""
-
-    def write_data(self, path, data):
-        now = time.time()
-        with self.lock:
-            conn = self._connect()
-            row = conn.execute(
-                "SELECT id FROM files WHERE path = ?", (path,)
-            ).fetchone()
-            if row is None:
+            try:
+                row = conn.execute("SELECT id, size FROM files WHERE path=?", (path,)).fetchone()
+                length = max(0, min(size, row["size"] - offset))
+                result = bytearray(length)
+                end = offset + length
+                chunks = conn.execute(
+                    "SELECT chunk_index, data FROM file_data WHERE file_id=? AND chunk_index BETWEEN ? AND ?",
+                    (row["id"], offset // CHUNK, (end - 1) // CHUNK),
+                )
+                for index, blob in chunks:
+                    start = index * CHUNK
+                    left, right = max(offset, start), min(end, start + len(blob))
+                    if left < right:
+                        result[left-offset:right-offset] = blob[left-start:right-start]
+                return bytes(result)
+            finally:
                 conn.close()
-                return False
-            file_id = row["id"]
-            existing = conn.execute(
-                "SELECT file_id FROM file_data WHERE file_id = ?", (file_id,)
-            ).fetchone()
-            if existing:
-                conn.execute(
-                    "UPDATE file_data SET data = ? WHERE file_id = ?",
-                    (data, file_id),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO file_data (file_id, data) VALUES (?, ?)",
-                    (file_id, data),
-                )
-            conn.execute(
-                "UPDATE files SET size = ?, mtime = ?, ctime = ? WHERE id = ?",
-                (len(data), now, now, file_id),
-            )
-            conn.commit()
-            conn.close()
-            return True
+
+    def write_data(self, path, data, offset):
+        with self.lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    file_id = conn.execute("SELECT id FROM files WHERE path=?", (path,)).fetchone()[0]
+                    copied = 0
+                    while copied < len(data):
+                        index, pos = divmod(offset + copied, CHUNK)
+                        count = min(CHUNK - pos, len(data) - copied)
+                        row = conn.execute("SELECT data FROM file_data WHERE file_id=? AND chunk_index=?",
+                                           (file_id, index)).fetchone()
+                        chunk = bytearray(row[0] if row else b"")
+                        chunk.extend(bytes(max(0, pos + count - len(chunk))))
+                        chunk[pos:pos + count] = data[copied:copied + count]
+                        conn.execute("INSERT OR REPLACE INTO file_data VALUES (?,?,?)", (file_id, index, chunk))
+                        copied += count
+                    if copied:
+                        now = time.time()
+                        conn.execute("UPDATE files SET size=max(size,?),mtime=?,ctime=? WHERE id=?",
+                                     (offset + copied, now, now, file_id))
+            finally:
+                conn.close()
+
+    def truncate(self, path, length):
+        with self.lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    file_id = conn.execute("SELECT id FROM files WHERE path=?", (path,)).fetchone()[0]
+                    index, tail = divmod(length, CHUNK)
+                    conn.execute("DELETE FROM file_data WHERE file_id=? AND chunk_index>=?",
+                                 (file_id, index + bool(tail)))
+                    if tail:
+                        conn.execute("UPDATE file_data SET data=substr(data,1,?) WHERE file_id=? AND chunk_index=?",
+                                     (tail, file_id, index))
+                    now = time.time()
+                    conn.execute("UPDATE files SET size=?,mtime=?,ctime=? WHERE id=?", (length, now, now, file_id))
+            finally:
+                conn.close()
 
     def rename(self, old, new):
         with self.lock:
             conn = self._connect()
+            conn.execute("DELETE FROM files WHERE path=?", (new,))
             conn.execute("UPDATE files SET path = ? WHERE path = ?", (new, old))
             children = conn.execute(
-                "SELECT path FROM files WHERE path LIKE ?",
-                (old.rstrip("/") + "/%",),
+                "SELECT path FROM files WHERE substr(path,1,length(?)) = ?",
+                (old + "/", old + "/"),
             ).fetchall()
             for child in children:
                 new_child = new + child["path"][len(old) :]
@@ -190,17 +209,4 @@ class Database:
             conn.close()
 
     def count_children(self, path):
-        with self.lock:
-            conn = self._connect()
-            if path == "/":
-                row = conn.execute(
-                    "SELECT COUNT(*) AS c FROM files WHERE path GLOB '/*' AND path NOT GLOB '/*/*' AND path != '/'"
-                ).fetchone()
-            else:
-                base = path.rstrip("/")
-                row = conn.execute(
-                    "SELECT COUNT(*) AS c FROM files WHERE path GLOB ? AND path NOT GLOB ?",
-                    (base + "/*", base + "/*/*"),
-                ).fetchone()
-            conn.close()
-            return row["c"]
+        return len(self.list_children(path))

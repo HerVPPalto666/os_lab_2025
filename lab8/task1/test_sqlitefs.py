@@ -1,7 +1,8 @@
+import errno
 import os
 import stat
 import tempfile
-import time
+import sqlite3
 import unittest
 
 from database import Database
@@ -75,6 +76,50 @@ class TestSQLiteFS(unittest.TestCase):
         attr = self.fs.getattr("/t.txt")
         self.assertEqual(attr["st_atime"], 100.0)
         self.assertEqual(attr["st_mtime"], 200.0)
+
+    def test_chunks_and_sparse_truncate(self):
+        self.fs.create("/chunks", 0o600)
+        self.fs.write("/chunks", b"abcd", 4094, None)
+        self.fs.write("/chunks", b"!", 16384, None)
+        self.assertEqual(self.fs.read("/chunks", 8, 4092, None), bytes(2) + b"abcd" + bytes(2))
+        with sqlite3.connect(self.temp_db.name) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM file_data").fetchone()[0], 3)
+        self.fs.truncate("/chunks", 4095)
+        self.fs.truncate("/chunks", 16385)
+        self.assertEqual(self.fs.read("/chunks", 5, 4094, None), b"a" + bytes(4))
+        self.assertEqual(self.fs.read("/chunks", 20, 20000, None), b"")
+        self.fs.truncate("/chunks", 0)
+        self.assertEqual(self.fs.getattr("/chunks")["st_size"], 0)
+
+    def test_legacy_blob_conversion(self):
+        self.fs.create("/legacy", 0o600)
+        data = b"x" * 4100
+        with sqlite3.connect(self.temp_db.name) as conn:
+            conn.execute("DROP TABLE file_data")
+            conn.execute("CREATE TABLE file_data(file_id INTEGER PRIMARY KEY, data BLOB)")
+            conn.execute("INSERT INTO file_data SELECT id,? FROM files WHERE path='/legacy'", (data,))
+            conn.execute("UPDATE files SET size=? WHERE path='/legacy'", (len(data),))
+        fs = SQLiteFS(Database(self.temp_db.name))
+        self.assertEqual(fs.read("/legacy", len(data), 0, None), data)
+
+    def test_directory_errors_and_replace(self):
+        self.fs.mkdir("/a%[t]", 0o755)
+        self.fs.create("/a%[t]/item", 0o600)
+        self.assertIn("item", self.fs.readdir("/a%[t]", None))
+        with self.assertRaises(OSError) as exc:
+            self.fs.rmdir("/a%[t]")
+        self.assertEqual(exc.exception.errno, errno.ENOTEMPTY)
+        self.fs.rename("/a%[t]", "/dir")
+        self.fs.create("/previous", 0o600)
+        self.fs.write("/dir/item", b"new", 0, None)
+        self.fs.rename("/dir/item", "/previous")
+        self.assertEqual(self.fs.read("/previous", 3, 0, None), b"new")
+        with self.assertRaises(OSError) as exc:
+            self.fs.create("/previous/child", 0o600)
+        self.assertEqual(exc.exception.errno, errno.ENOTDIR)
+        with self.assertRaises(OSError) as exc:
+            self.fs.unlink("/dir")
+        self.assertEqual(exc.exception.errno, errno.EISDIR)
 
     def test_persistence(self):
         self.fs.create("/persist.txt", 0o644)

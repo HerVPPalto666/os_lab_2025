@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
-import os
-import shutil
-import time
+"""Демонстрационное хранилище с одним процессом-владельцем метаданных."""
 import hashlib
 import json
-from dataclasses import dataclass, asdict
-from enum import Enum
-from typing import Optional, Dict
+import os
+import queue
+import sys
+import threading
+import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
-
-
-class StorageTier(Enum):
-    HOT = "hot"
-    WARM = "warm"
-    COLD = "cold"
 
 
 @dataclass
@@ -28,138 +23,138 @@ class FileMetadata:
 
 
 class HybridStorageManager:
-    def __init__(
-        self,
-        hot_path: str,
-        warm_path: str,
-        cold_path: str,
-        hot_to_warm_sec: float = 7 * 86400,
-        warm_to_cold_sec: float = 30 * 86400,
-        meta_path: str = None,
-    ):
-        self.paths = {
-            StorageTier.HOT: Path(hot_path),
-            StorageTier.WARM: Path(warm_path),
-            StorageTier.COLD: Path(cold_path),
-        }
-        self.hot_to_warm_sec = hot_to_warm_sec
-        self.warm_to_cold_sec = warm_to_cold_sec
-        self.meta_path = Path(meta_path) if meta_path else self.paths[StorageTier.HOT] / "metadata.json"
-        self.metadata: Dict[str, FileMetadata] = {}
-        self._ensure_dirs()
-        self._load_meta()
-
-    def _ensure_dirs(self):
+    def __init__(self, hot_path, warm_path, cold_path, hot_to_warm_sec=7 * 86400,
+                 warm_to_cold_sec=30 * 86400, meta_path=None):
+        self.paths = dict(hot=Path(hot_path), warm=Path(warm_path), cold=Path(cold_path))
         for path in self.paths.values():
             path.mkdir(parents=True, exist_ok=True)
+        self.hot_age = hot_to_warm_sec
+        self.cold_age = warm_to_cold_sec
+        self.meta_path = Path(meta_path) if meta_path else self.paths["hot"] / "metadata.json"
+        raw = json.loads(self.meta_path.read_text()) if self.meta_path.exists() else {}
+        self.metadata = {name: FileMetadata(**record) for name, record in raw.items()}
+        self.moves = 0
 
-    def _load_meta(self):
-        if self.meta_path.exists():
-            raw = json.loads(self.meta_path.read_text())
-            self.metadata = {k: FileMetadata(**v) for k, v in raw.items()}
+    def _save(self):
+        temporary = self.meta_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(self.status(), indent=2))
+        temporary.replace(self.meta_path)
 
-    def _save_meta(self):
-        payload = {k: asdict(v) for k, v in self.metadata.items()}
-        self.meta_path.write_text(json.dumps(payload, indent=2))
-
-    def put(self, filename: str, data: bytes) -> FileMetadata:
-        path = self.paths[StorageTier.HOT] / filename
-        path.write_bytes(data)
-        meta = FileMetadata(
-            filename=filename,
-            tier=StorageTier.HOT.value,
-            size=len(data),
-            created_at=time.time(),
-            last_accessed=time.time(),
-            access_count=1,
-            checksum=hashlib.md5(data).hexdigest(),
-        )
+    def put(self, filename, data):
+        if not filename or Path(filename).name != filename or filename in {".", "..", "metadata.json", "metadata.tmp"}:
+            raise ValueError("Укажите простое имя файла, например demo.txt")
+        previous = self.metadata.get(filename)
+        (self.paths["hot"] / filename).write_bytes(data)
+        now = time.time()
+        meta = FileMetadata(filename, "hot", len(data), now, now, 1, hashlib.sha256(data).hexdigest())
         self.metadata[filename] = meta
-        self._save_meta()
+        self._save()
+        if previous and previous.tier != "hot":
+            (self.paths[previous.tier] / filename).unlink(missing_ok=True)
         return meta
 
-    def get(self, filename: str) -> Optional[bytes]:
-        if filename not in self.metadata:
+    def _read(self, meta):
+        data = (self.paths[meta.tier] / meta.filename).read_bytes()
+        # Старые записи менеджера содержат MD5.
+        digest = hashlib.md5 if len(meta.checksum) == 32 else hashlib.sha256
+        if digest(data).hexdigest() != meta.checksum:
+            raise IOError(f"Контрольная сумма {meta.filename} отличается")
+        return data
+
+    def _move(self, meta, tier, data):
+        source = self.paths[meta.tier] / meta.filename
+        target = self.paths[tier] / meta.filename
+        target.write_bytes(data)
+        if target.read_bytes() != data:
+            raise IOError(f"Ошибка копирования {meta.filename}")
+        previous = meta.tier
+        meta.tier = tier
+        try:
+            self._save()
+        except OSError:
+            meta.tier = previous
+            raise
+        source.unlink()
+        self.moves += 1
+        print(f"Миграция {meta.filename}: {previous} -> {tier}", flush=True)
+
+    def get(self, filename):
+        meta = self.metadata.get(filename)
+        if meta is None:
             return None
-        meta = self.metadata[filename]
-        tier = StorageTier(meta.tier)
-        if tier != StorageTier.HOT:
-            self._promote(filename)
-            tier = StorageTier.HOT
-        path = self.paths[tier] / filename
+        data = self._read(meta)
+        if meta.tier != "hot":
+            self._move(meta, "hot", data)
         meta.last_accessed = time.time()
         meta.access_count += 1
-        self._save_meta()
-        return path.read_bytes()
+        self._save()
+        return data
 
-    def status(self) -> Dict[str, dict]:
+    def status(self):
         return {name: asdict(meta) for name, meta in self.metadata.items()}
 
-    def _move(self, filename: str, src: StorageTier, dst: StorageTier):
-        src_path = self.paths[src] / filename
-        dst_path = self.paths[dst] / filename
-        shutil.move(str(src_path), str(dst_path))
-        self.metadata[filename].tier = dst.value
-        self._save_meta()
-
-    def _promote(self, filename: str):
-        meta = self.metadata[filename]
-        current = StorageTier(meta.tier)
-        if current == StorageTier.HOT:
-            return
-        self._move(filename, current, StorageTier.HOT)
-
-    def _demote(self, filename: str, target: StorageTier):
-        meta = self.metadata[filename]
-        current = StorageTier(meta.tier)
-        if current == target:
-            return
-        self._move(filename, current, target)
+    def metrics(self):
+        tiers = {tier: {"files": 0, "bytes": 0} for tier in self.paths}
+        for item in self.metadata.values():
+            tiers[item.tier]["files"] += 1
+            tiers[item.tier]["bytes"] += item.size
+        return {"moves_since_start": self.moves, "tiers": tiers}
 
     def migrate(self):
         now = time.time()
-        for filename, meta in list(self.metadata.items()):
+        for meta in self.metadata.values():
             age = now - meta.last_accessed
-            tier = StorageTier(meta.tier)
-            if tier == StorageTier.HOT and age > self.hot_to_warm_sec:
-                self._demote(filename, StorageTier.WARM)
-            elif tier == StorageTier.WARM and age > self.warm_to_cold_sec:
-                self._demote(filename, StorageTier.COLD)
+            if meta.tier == "hot" and age >= self.hot_age:
+                self._move(meta, "warm", self._read(meta))
+            elif meta.tier == "warm" and age >= self.cold_age:
+                self._move(meta, "cold", self._read(meta))
+
+
+def read_commands(commands):
+    for line in sys.stdin:
+        commands.put(line.strip())
+    commands.put("quit")
 
 
 def main():
-    hot = os.environ.get("HOT_PATH", "/data/hot")
-    warm = os.environ.get("WARM_PATH", "/data/warm")
-    cold = os.environ.get("COLD_PATH", "/data/cold")
-    hot_age = float(os.environ.get("HOT_TO_WARM_SEC", str(7 * 86400)))
-    warm_age = float(os.environ.get("WARM_TO_COLD_SEC", str(30 * 86400)))
-    mgr = HybridStorageManager(hot, warm, cold, hot_age, warm_age)
-
-    print("Hybrid Storage CLI. Commands: put <name> <text>, get <name>, status, migrate, quit")
+    mgr = HybridStorageManager(
+        os.getenv("HOT_PATH", "/data/hot"), os.getenv("WARM_PATH", "/data/warm"),
+        os.getenv("COLD_PATH", "/data/cold"), float(os.getenv("HOT_TO_WARM_SEC", 7 * 86400)),
+        float(os.getenv("WARM_TO_COLD_SEC", 30 * 86400)),
+    )
+    commands = queue.Queue()
+    threading.Thread(target=read_commands, args=(commands,), daemon=True).start()
+    print("Команды: put <имя> <текст>, get <имя>, status, metrics, migrate, quit", flush=True)
+    next_check = time.monotonic() + 1
     while True:
         try:
-            line = input("> ").strip()
-        except EOFError:
-            break
-        if not line:
-            continue
-        parts = line.split(" ", 2)
-        cmd = parts[0].lower()
-        if cmd == "quit":
-            break
-        if cmd == "put" and len(parts) >= 3:
-            meta = mgr.put(parts[1], parts[2].encode())
-            print(meta)
-        elif cmd == "get" and len(parts) >= 2:
-            data = mgr.get(parts[1])
-            print(data.decode() if data is not None else "NOT FOUND")
-        elif cmd == "status":
-            print(json.dumps(mgr.status(), indent=2))
-        elif cmd == "migrate":
-            mgr.migrate()
-            print(json.dumps(mgr.status(), indent=2))
-        else:
-            print("Unknown command")
+            if time.monotonic() >= next_check:
+                next_check = time.monotonic() + 1
+                mgr.migrate()
+            try:
+                line = commands.get(timeout=max(0, next_check - time.monotonic()))
+            except queue.Empty:
+                continue
+            args = line.split(maxsplit=2)
+            if not args:
+                continue
+            if args == ["quit"]:
+                return
+            if args == ["migrate"]:
+                mgr.migrate()
+            elif args == ["metrics"]:
+                print(json.dumps(mgr.metrics(), indent=2))
+            elif args == ["status"]:
+                print(json.dumps(mgr.status(), indent=2))
+            elif args[0] == "put" and len(args) == 3:
+                print(mgr.put(args[1], args[2].encode()))
+            elif args[0] == "get" and len(args) == 2:
+                data = mgr.get(args[1])
+                print("Файл отсутствует" if data is None else data.decode())
+            else:
+                print("Проверьте команду и число аргументов")
+        except (ValueError, OSError) as exc:
+            print(f"Ошибка: {exc}", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

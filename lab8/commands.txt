@@ -1,79 +1,55 @@
-# Lab8 commands (FUSE / MinIO / hybrid storage)
+ЛР8 · ПИН-33 · GitHub Codespaces · команды для Bash
 
-# --- Arch ---
-sudo pacman -Syu
-sudo pacman -S --noconfirm fuse2 fuse3 python python-pip python-virtualenv docker docker-compose
-# optional FUSE S3 clients:
-# sudo pacman -S --noconfirm s3fs-fuse
-# goofys: download binary from GitHub releases
+Начало каждого нового терминала:
+cd "$(git rev-parse --show-toplevel)/lab8"
+docker compose version
+ls -l /dev/fuse
+docker compose -f task2/docker-compose.yml build
 
-cd lab8
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+Задание 1. Автоматический сценарий:
+docker compose -f task2/docker-compose.yml run --rm --no-deps lab sqlite-demo.sh
 
-# Task 1
-cd task1
-../.venv/bin/python test_sqlitefs.py
-mkdir -p /tmp/sqlitefs_mnt
-../.venv/bin/python sqlitefs.py /tmp/sqlitefs_mnt --database test.db --foreground &
-sleep 1
-echo 'Hello, FUSE!' > /tmp/sqlitefs_mnt/test.txt
-cat /tmp/sqlitefs_mnt/test.txt
-mkdir /tmp/sqlitefs_mnt/mydir
-ls -la /tmp/sqlitefs_mnt/
-fusermount -u /tmp/sqlitefs_mnt
-cd ..
+Ручная проверка. Войти в контейнер:
+docker compose -f task2/docker-compose.yml run --rm --no-deps lab bash
+В контейнере:
+cd /lab/task1
+mkdir -p /tmp/mnt
+python sqlitefs.py /tmp/mnt --database /tmp/demo.db --foreground &
+mountpoint /tmp/mnt
+Если демон ещё запускается, повторите mountpoint. После подтверждения монтирования:
+mkdir /tmp/mnt/video
+echo 'PIN-33' > /tmp/mnt/video/demo.txt
+cat /tmp/mnt/video/demo.txt
+chmod 600 /tmp/mnt/video/demo.txt
+mv /tmp/mnt/video/demo.txt /tmp/mnt/video/final.txt
+ls -l /tmp/mnt/video
+fusermount -u /tmp/mnt
+python sqlitefs.py /tmp/mnt --database /tmp/demo.db --foreground &
+mountpoint /tmp/mnt
+cat /tmp/mnt/video/final.txt
+fusermount -u /tmp/mnt
+exit
 
-# Task 2
-cd task2
-docker compose up -d
-sleep 5
-../.venv/bin/python -m benchmark.main --output results
-# optional mounts:
-# echo 'minioadmin:minioadmin123' > ~/.passwd-s3fs && chmod 600 ~/.passwd-s3fs
-# s3fs benchmark /mnt/s3fs -o passwd_file=$HOME/.passwd-s3fs -o url=http://127.0.0.1:9000 -o use_path_request_style
-# ../.venv/bin/python -m benchmark.main --output results --s3fs-mount /mnt/s3fs
-docker compose down -v
-cd ..
+Задание 2. Из каталога lab8:
+docker compose -f task2/docker-compose.yml run --rm lab
+ls -lh task2/results
+docker compose -f task2/docker-compose.yml down
 
-# Task 3
-cd task3
-docker compose up -d --build
-docker compose run --rm app
-# put demo.txt hello
-# get demo.txt
-# status
-# migrate
-# quit
-docker compose down -v
-cd ..
+Задание 3. Из каталога lab8:
+docker compose -f task3/docker-compose.yml run --rm app bash -ec 'mount-s3.sh hybrid-storage && python /lab/task3/app/demo.py'
+docker compose -f task3/docker-compose.yml run --rm app
+В интерактивном приложении:
+put video.txt Кадр 33
+status
+Через 10–11 секунд посмотрите metrics и список объектов бакета hybrid-storage (порт 9001).
+Через 40–41 секунду с момента put:
+status
+get video.txt
+metrics
+quit
+После возврата в терминал:
+docker compose -f task3/docker-compose.yml down
 
-# --- Ubuntu ---
-sudo apt -y update
-sudo apt -y install fuse libfuse-dev python3 python3-pip python3-venv docker.io docker-compose-v2 s3fs
-
-cd lab8
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-
-cd task1
-../.venv/bin/python test_sqlitefs.py
-mkdir -p /tmp/sqlitefs_mnt
-../.venv/bin/python sqlitefs.py /tmp/sqlitefs_mnt --database test.db --foreground &
-sleep 1
-echo 'Hello, FUSE!' > /tmp/sqlitefs_mnt/test.txt
-cat /tmp/sqlitefs_mnt/test.txt
-fusermount -u /tmp/sqlitefs_mnt
-cd ..
-
-cd task2
-docker compose up -d
-sleep 5
-../.venv/bin/python -m benchmark.main --output results
-docker compose down -v
-cd ..
-
-cd task3
-docker compose up -d --build
-docker compose run --rm app
-docker compose down -v
+Если порт консоли занят другим проектом, перед запуском:
+export LAB8_CONSOLE_PORT=19001
+В этом случае открывайте 19001 через Ports. Порт API между контейнерами остаётся 9000.

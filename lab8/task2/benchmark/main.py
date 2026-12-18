@@ -1,121 +1,75 @@
-#!/usr/bin/env python3
 import argparse
 import json
+import os
+import platform
+import subprocess
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
-from benchmark.filesystem import (
-    FilesystemRandomIO,
-    FilesystemSequentialRead,
-    FilesystemSequentialWrite,
-    FilesystemSmallFiles,
-)
-from benchmark.native_s3 import (
-    NativeS3SequentialRead,
-    NativeS3SequentialWrite,
-    NativeS3SmallFiles,
-)
-from benchmark import workloads
-from benchmark.visualize import plot_latency_percentiles, plot_throughput_comparison
+import boto3
+
+from .filesystem import Filesystem
+from .native_s3 import NativeS3
+from .visualize import plot
+from .workloads import run_suite
 
 
-def run_fs_suite(root: Path, label: str, scale: float = 1.0):
-    results = {}
-    benches = [
-        (
-            FilesystemSequentialWrite(str(root / "seqw"), size=int(1024 * 1024 * scale)),
-            max(5, int(workloads.SEQUENTIAL_WRITE["iterations"] * scale)),
-        ),
-        (
-            FilesystemSequentialRead(
-                str(root / "seqr"),
-                size=int(1024 * 1024 * scale),
-                files=max(5, int(workloads.SEQUENTIAL_READ["files"] * scale)),
-            ),
-            max(5, int(workloads.SEQUENTIAL_READ["iterations"] * scale)),
-        ),
-        (
-            FilesystemRandomIO(str(root / "rand")),
-            max(10, int(workloads.RANDOM_IO["iterations"] * scale)),
-        ),
-        (
-            FilesystemSmallFiles(str(root / "small")),
-            max(10, int(workloads.SMALL_FILES["iterations"] * scale)),
-        ),
-    ]
-    for bench, iters in benches:
-        result = bench.run(iterations=iters)
-        results[f"{label}:{result.name.split(':', 1)[0]}"] = result.to_dict()
-    return results
-
-
-def run_native_suite(endpoint, access, secret, bucket, scale=1.0):
-    results = {}
-    benches = [
-        (
-            NativeS3SequentialWrite(endpoint, access, secret, bucket, size=int(256 * 1024 * scale)),
-            max(5, int(15 * scale)),
-        ),
-        (
-            NativeS3SequentialRead(
-                endpoint, access, secret, bucket, size=int(256 * 1024 * scale), files=5
-            ),
-            max(5, int(15 * scale)),
-        ),
-        (
-            NativeS3SmallFiles(endpoint, access, secret, bucket, size=4096),
-            max(10, int(20 * scale)),
-        ),
-    ]
-    for bench, iters in benches:
-        result = bench.run(iterations=iters)
-        results[result.name] = result.to_dict()
-    return results
+def mount_type(path, driver):
+    result = subprocess.check_output(
+        ["findmnt", "--mountpoint", str(path), "--noheadings", "--output", "FSTYPE,SOURCE"],
+        text=True,
+    ).strip()
+    if driver not in result.lower() or "fuse" not in result.lower():
+        raise ValueError(f"{path}: ожидался {driver}, получено {result!r}")
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", default="results")
     parser.add_argument("--s3-endpoint", default="http://127.0.0.1:9000")
-    parser.add_argument("--access-key", default="minioadmin")
-    parser.add_argument("--secret-key", default="minioadmin123")
     parser.add_argument("--bucket", default="benchmark")
-    parser.add_argument("--skip-s3", action="store_true")
-    parser.add_argument("--s3fs-mount", default="")
-    parser.add_argument("--goofys-mount", default="")
+    parser.add_argument("--skip-s3", action="store_true", help="только локальная проверка")
+    parser.add_argument("--s3fs-mount", type=Path)
+    parser.add_argument("--goofys-mount", type=Path)
     args = parser.parse_args()
+    roots = {"local-fs": None}
+    mounts = {}
+    if not args.skip_s3:
+        for driver, path in [("s3fs", args.s3fs_mount), ("goofys", args.goofys_mount)]:
+            if path is None:
+                parser.error(f"укажите --{driver}-mount для полного сравнения")
+            mounts[driver] = mount_type(path, driver)
+            roots[driver] = path
 
+    results = {}
+    for label, root in roots.items():
+        print(f"Измеряется {label}", flush=True)
+        with tempfile.TemporaryDirectory(prefix="lab8-", dir=root) as directory:
+            results[label] = run_suite(Filesystem(Path(directory)))
+    if not args.skip_s3:
+        print("Измеряется native-s3", flush=True)
+        client = boto3.client("s3", endpoint_url=args.s3_endpoint, region_name="us-east-1")
+        prefix = f"lab8-{uuid4()}/"
+        try:
+            results["native-s3"] = run_suite(NativeS3(client, args.bucket, prefix))
+        finally:
+            # При прерывании очищаем только уникальный префикс своего запуска.
+            pages = client.get_paginator("list_objects_v2").paginate(Bucket=args.bucket, Prefix=prefix)
+            for page in pages:
+                for obj in page.get("Contents", []):
+                    client.delete_object(Bucket=args.bucket, Key=obj["Key"])
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
-    all_results = {}
-
-    with tempfile.TemporaryDirectory(prefix="bench_local_") as tmp:
-        all_results.update(run_fs_suite(Path(tmp), "local-fs", scale=0.5))
-
-    if args.s3fs_mount:
-        all_results.update(run_fs_suite(Path(args.s3fs_mount), "s3fs", scale=0.3))
-    if args.goofys_mount:
-        all_results.update(run_fs_suite(Path(args.goofys_mount), "goofys", scale=0.3))
-
-    if not args.skip_s3:
-        try:
-            all_results.update(
-                run_native_suite(
-                    args.s3_endpoint,
-                    args.access_key,
-                    args.secret_key,
-                    args.bucket,
-                    scale=0.5,
-                )
-            )
-        except Exception as exc:
-            print(f"Native S3 skipped: {exc}")
-
-    raw_path = out / "raw_results.json"
-    raw_path.write_text(json.dumps(all_results, indent=2))
-    plot_throughput_comparison(all_results, str(out / "throughput.png"))
-    plot_latency_percentiles(all_results, str(out / "latency.png"))
-    print(f"Saved results to {raw_path}")
+    metadata = dict(utc=datetime.now(timezone.utc).isoformat(), kernel=platform.release(),
+                    python=platform.python_version(), machine=platform.machine(), mounts=mounts,
+                    endpoint=None if args.skip_s3 else args.s3_endpoint,
+                    mode="local" if args.skip_s3 else "full")
+    (out / "raw_results.json").write_text(json.dumps(dict(environment=metadata, results=results), indent=2))
+    plot(results, out)
+    print(f"Результаты сохранены в {out}")
 
 
 if __name__ == "__main__":
